@@ -41,6 +41,7 @@ These members are public:
 - `dataDir`, `agentDir`, `pocketVersion` (running-server package version, since 0.16.0)
 - `notice(level, message, id?)`
 - `resolveModel(spec)`, `subagentModels()`, `modelProblem(ref, fresh?)`, `modelInfo(spec)` (exact local metadata, since 0.16.0)
+- [`classify(request)`](../reference/host.md#classify) and `ClassifyRequest`: one classifier-model call through the owner's stored provider sign-ins (experimental, since 0.31.0)
 - `requesterOf(conversationId)`
 - `cwdOf(conversationId)` (experimental, since 0.28.0)
 - `registerWorkspaceProvider(scheme, provider)` and `WorkspaceProvider` (experimental, since 0.28.0: [Execution environments for workspaces](../workspaces.md))
@@ -57,7 +58,7 @@ These members are public:
 - [`annotateTurns(name, annotate)`](../reference/host.md#annotateturns), `Turn`, and `TurnAnnotator`: notes for the model after a person's message (experimental, since 0.30.0: [Turn notes](../turn-notes.md))
 - `on(event, listener)` and the events of `AppEvents` (experimental, since 0.22.0: [Events, services, and settings](../services-settings.md))
 
-These members are on `host` for Pi Pocket's own built-in extensions: `guard`, `approvals`, `schedules`, `goals`, `browsers`, `memory`, `watches`, `repoWatches`, `gallery`, `updates`, `pip`, `pipCompaction`, `toolNames`, `stopToolCall`, `waitsForLimit`, and `alertOwner`, and `linkedSessions.activity`, `linkedSessions.stopCall`, and `linkedSessions.onLedRun`. They are **internal**. A drop-in can read them, but their shapes can change in any release. One of them becomes public only through a request for an extension point ([core-or-extension.md](core-or-extension.md#ask-for-a-new-extension-point)).
+These members are on `host` for Pi Pocket's own built-in extensions: `guard`, `approvals`, `schedules`, `goals`, `browsers`, `memory`, `watches`, `repoWatches`, `gallery`, `updates`, `pip`, `pipCompaction`, `toolNames`, `stopToolCall`, `waitsForLimit`, and `alertOwner`, and `linkedSessions.activity`, `linkedSessions.stopCall`, `linkedSessions.onLedRun`, `linkedSessions.step`, `linkedSessions.changed`, `linkedSessions.role`, and `linkedSessions.read`. They are **internal**. A drop-in can read them, but their shapes can change in any release. One of them becomes public only through a request for an extension point ([core-or-extension.md](core-or-extension.md#ask-for-a-new-extension-point)).
 
 The host's members do not change while modules reload. A new member comes only after a restart, so a module that uses a new member must check that it is there ([Using the host](../host.md)).
 

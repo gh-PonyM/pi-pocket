@@ -14,6 +14,7 @@ import {
     type FromPiData,
     NOTE_ENTRY,
     TURN_NOTE_ENTRY,
+    UPLOAD_INPUT,
     type TurnNoteData,
     SHELL_ENTRY,
     type ShellData,
@@ -92,7 +93,7 @@ export type ClientEntry =
     | { id: number; kind: "fromPi"; title: string; file: string }
     | { id: number; kind: "other"; entryKind: string };
 
-/** Entry kinds that show as transcript rows: a tool's result shows in its call's card. As `isRow` in `web/store.js`. */
+/** Entry kinds that show as transcript rows: a tool's result shows in its call's card. As `isRow` in `web/actions.js`. */
 const ROW_KINDS = new Set([
     "user",
     "assistant",
@@ -554,6 +555,8 @@ export function projectEntry(
     const presentations = options?.presentations;
 
     switch (entry.kind) {
+        case UPLOAD_INPUT:
+
         case "pi.user": {
             const pieces = userPieces(message);
             const spec =
