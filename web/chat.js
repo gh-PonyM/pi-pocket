@@ -3,7 +3,7 @@
 
 import { Component } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { Avatar, initials, personColor } from "./avatar.js";
+import { Avatar, personColor } from "./avatar.js";
 import { notesDrafts } from "./notes-drafts.js";
 import {
     actions,
@@ -17,7 +17,9 @@ import {
     drafts,
     insertIntoComposer,
     isLoaded,
+    isRow,
     loadEarlier,
+    loadedFrom,
     markChatRead,
     notify,
     openSheet,
@@ -199,6 +201,287 @@ function show(entryId, jump, quiet) {
     );
 }
 
+/** How many entries a page of earlier history holds (`app.history`), and how many contiguous pages a jump tries before seeking directly. */
+const HISTORY_PAGE = 400;
+
+/**
+ * Resolve a target entry id inside an ordered list of entries to a renderable transcript row id.
+ * Tool results render inside their calling assistant entry, so they resolve to `{ rowId, callId, found: true }`.
+ */
+function resolveTarget(entries, entryId) {
+    const entry = entries.find((each) => each && each.id === entryId);
+
+    if (!entry) {
+        return { found: false };
+    }
+
+    if (entry.kind === "toolResult" && entry.callId) {
+        const owner = entries.find(
+            (each) =>
+                each &&
+                each.kind === "assistant" &&
+                Array.isArray(each.blocks) &&
+                each.blocks.some((block) => block.type === "toolCall" && block.id === entry.callId),
+        );
+
+        if (owner) {
+            return { rowId: owner.id, callId: entry.callId, found: true };
+        }
+
+        return { found: false, needsOwner: true, callId: entry.callId };
+    }
+
+    if (isRow(entry)) {
+        return { rowId: entry.id, found: true };
+    }
+
+    return { found: false };
+}
+
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+const activeEntriesOf = (view) => view.order.map((id) => view.entries.get(id)).filter(Boolean);
+
+const firstRowOf = (view) => activeEntriesOf(view).find((each) => isRow(each));
+
+/**
+ * Jump to any authorized historical or active entry in the current session, including `toolResult` entries,
+ * with `GET /api/c/:id/history?around=<entryId>` for entries before the loaded transcript.
+ */
+export async function jumpToHistoricalEntry(entryId) {
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+        return false;
+    }
+
+    closeSheet();
+    const jump = ++jumps;
+    const { conversationId } = store.state;
+    const current = () => jump === jumps && store.state.conversationId === conversationId;
+
+    const finish = async (rowId, callId) => {
+        if (!current()) {
+            return false;
+        }
+
+        if (callId !== undefined) {
+            // Wait one frame after mounting new history/items so Preact's post-paint `useEffect`
+            // listeners (`pocket:reveal-call`) are registered before dispatching.
+            await nextFrame();
+
+            if (!current()) {
+                return false;
+            }
+
+            document.dispatchEvent(
+                new CustomEvent("pocket:reveal-call", { detail: { entryId: rowId, callId } }),
+            );
+        }
+
+        const pending = jumpToEntry(rowId);
+        const afterJump = jumps;
+        const ok = await pending;
+
+        if (
+            ok &&
+            callId !== undefined &&
+            jumps === afterJump &&
+            store.state.conversationId === conversationId
+        ) {
+            const findOpenStep = () =>
+                [...document.querySelectorAll(".step.open[data-call-id]")].find(
+                    (node) => node.dataset.callId === callId,
+                );
+            let step = findOpenStep();
+
+            if (!step) {
+                document.dispatchEvent(
+                    new CustomEvent("pocket:reveal-call", { detail: { entryId: rowId, callId } }),
+                );
+                await nextFrame();
+                await nextFrame();
+
+                if (jumps !== afterJump || store.state.conversationId !== conversationId) {
+                    return ok;
+                }
+
+                step =
+                    findOpenStep() ??
+                    [...document.querySelectorAll(".step[data-call-id]")].find(
+                        (node) => node.dataset.callId === callId,
+                    );
+            }
+
+            if (step) {
+                const tall = step.getBoundingClientRect().height > innerHeight / 2;
+                const still = document.documentElement.dataset.motion === "reduced";
+
+                step.scrollIntoView({
+                    block: tall ? "start" : "center",
+                    behavior: still ? "auto" : "smooth",
+                });
+                step.classList.remove("flash");
+                void step.offsetWidth;
+                step.classList.add("flash");
+            }
+        }
+
+        return ok;
+    };
+
+    try {
+        // 1. Active context (`view.order` / `view.entries`).
+        const { view } = store.state;
+
+        if (view.order.includes(entryId)) {
+            if (!isLoaded(view, entryId)) {
+                await loadEarlier({ from: entryId });
+
+                if (!current()) {
+                    return false;
+                }
+            }
+
+            let active = activeEntriesOf(store.state.view);
+            let target = resolveTarget(active, entryId);
+
+            if (target.needsOwner && loadedFrom(store.state.view) > 0) {
+                await loadEarlier();
+
+                if (!current()) {
+                    return false;
+                }
+
+                active = activeEntriesOf(store.state.view);
+                target = resolveTarget(active, entryId);
+            }
+
+            if (target.found) {
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        // 2. Already-loaded earlier history (`store.state.history`).
+        const existingHistory = Array.isArray(store.state.history) ? store.state.history : [];
+
+        if (existingHistory.length > 0) {
+            const combined = [...existingHistory, ...activeEntriesOf(store.state.view)];
+            const target = resolveTarget(combined, entryId);
+
+            if (target.found) {
+                if (loadedFrom(store.state.view) > 0) {
+                    await loadEarlier();
+
+                    if (!current()) {
+                        return false;
+                    }
+                }
+
+                const firstRow = firstRowOf(store.state.view);
+
+                if (firstRow && store.state.transcriptFrom !== firstRow.id) {
+                    store.set({ transcriptFrom: firstRow.id });
+                    await nextFrame();
+                }
+
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        // 3. A window around the entry. Within HISTORY_PAGE entries of the active context, it reaches that
+        // context, so the transcript stays continuous; further back it is detached.
+        const firstActiveId = store.state.view.order[0];
+
+        // History mounts only above a fully loaded active context.
+        if (firstActiveId !== undefined && loadedFrom(store.state.view) > 0) {
+            await loadEarlier({ from: firstActiveId });
+
+            if (!current()) {
+                return false;
+            }
+
+            const target = resolveTarget(activeEntriesOf(store.state.view), entryId);
+
+            if (target.found) {
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        const joined =
+            firstActiveId !== undefined &&
+            entryId < firstActiveId &&
+            firstActiveId - entryId <= HISTORY_PAGE;
+        let windowEntries = await actions.historyAround(
+            entryId,
+            joined ? firstActiveId : undefined,
+        );
+
+        if (!current()) {
+            return false;
+        }
+
+        if (Array.isArray(windowEntries) && windowEntries.length > 0) {
+            const active = activeEntriesOf(store.state.view);
+            let target = resolveTarget([...windowEntries, ...active], entryId);
+
+            // A tool result's assistant can lie just before the window: fetch one older page.
+            if (target.needsOwner && windowEntries[0].id > 1) {
+                const older = await actions.history(windowEntries[0].id);
+
+                if (!current()) {
+                    return false;
+                }
+
+                if (Array.isArray(older) && older.length > 0) {
+                    windowEntries = [...older, ...windowEntries];
+                    target = resolveTarget([...windowEntries, ...active], entryId);
+                }
+            }
+
+            if (target.found) {
+                const firstId = Math.min(target.rowId, entryId);
+                const lastId = Math.max(target.rowId, entryId);
+                const start = Math.max(
+                    0,
+                    windowEntries.findIndex((each) => each.id === firstId) - 15,
+                );
+                const lastIndex = windowEntries.findIndex((each) => each.id === lastId);
+                const end = joined || lastIndex === -1 ? windowEntries.length : lastIndex + 25;
+                const history = windowEntries.slice(start, end);
+                const firstRow = firstRowOf(store.state.view);
+
+                store.set({
+                    history,
+                    historyMeta: {
+                        detached: !joined,
+                        aroundEntryId: entryId,
+                        hasOlder: (history[0]?.id ?? 0) > 1,
+                    },
+                    ...(firstRow ? { transcriptFrom: firstRow.id } : {}),
+                });
+                await nextFrame();
+
+                return finish(target.rowId, target.callId);
+            }
+        }
+
+        if (!current()) {
+            return false;
+        }
+
+        notify("info", "That historical entry is not available in this session.");
+
+        return false;
+    } catch {
+        if (!current()) {
+            return false;
+        }
+
+        notify("info", "That historical entry is not available in this session.");
+
+        return false;
+    }
+}
+
 /** Chat text with `@Name` mentions of known people highlighted (and the reader's own name more so). */
 function MessageText({ text, mentions, users, me }) {
     const named = users
@@ -342,12 +625,16 @@ function ChatTab({ highlight, focus }) {
     const [sending, setSending] = useState(false);
     const [selected, setSelected] = useState(highlight ?? null);
     const [mention, setMention] = useState(null);
+    const [mentionPick, setMentionPick] = useState(0);
+    const [hasNew, setHasNew] = useState(false);
     const log = useRef(null);
     const box = useRef(null);
     const pinned = new Set((view.pins ?? []).map((pin) => pin.chatId).filter(Boolean));
 
     // The newest message, not the count: the chat keeps its last 500, so the count stops changing.
     const newest = chat.at(-1)?.id;
+    const seenNewest = useRef(newest);
+    const highlighted = useRef(false);
 
     useEffect(() => markChatRead(), [newest]);
     useEffect(() => chatLogShown(), []);
@@ -370,15 +657,22 @@ function ChatTab({ highlight, focus }) {
             return;
         }
 
-        const target = highlight && element.querySelector(`[data-chat="${CSS.escape(highlight)}"]`);
+        const target =
+            highlight &&
+            !highlighted.current &&
+            element.querySelector(`[data-chat="${CSS.escape(highlight)}"]`);
 
         if (target) {
+            highlighted.current = true;
             follow.current.on = false;
             target.scrollIntoView({ block: "center" });
-        } else {
-            follow.current.on = true;
+        } else if (follow.current.on) {
             stick();
+        } else if (newest !== undefined && newest !== seenNewest.current) {
+            setHasNew(true);
         }
+
+        seenNewest.current = newest;
     }, [newest]);
     // Following, it stays at the bottom while things settle: the panel opening, a pin showing above it, the box under it
     // growing, a message taking its room.
@@ -395,8 +689,13 @@ function ChatTab({ highlight, focus }) {
                 return;
             }
 
-            follow.current.on =
-                element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+            const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+
+            follow.current.on = atBottom;
+
+            if (atBottom) {
+                setHasNew(false);
+            }
         };
 
         const sizes = new ResizeObserver(stick);
@@ -445,6 +744,7 @@ function ChatTab({ highlight, focus }) {
         drafts.set(draftKey, value);
         typing(value.trim() === "" ? null : "chat");
         setMention(collab() ? mentionQuery(value, caret) : null);
+        setMentionPick(0);
     };
 
     const candidates = mention
@@ -456,6 +756,8 @@ function ChatTab({ highlight, focus }) {
               )
               .slice(0, 5)
         : [];
+    const activeMention =
+        candidates.length > 0 ? Math.max(0, Math.min(mentionPick, candidates.length - 1)) : 0;
 
     const pick = (user) => {
         const element = box.current;
@@ -483,6 +785,8 @@ function ChatTab({ highlight, focus }) {
         setSending(false);
 
         if (ok) {
+            follow.current.on = true;
+            setHasNew(false);
             update("");
             store.set({ chatQuote: null });
 
@@ -493,7 +797,7 @@ function ChatTab({ highlight, focus }) {
     };
 
     return html`<div class="chat-label">
-        <${Icon} name="eye" size=${12} />Side chat · Pi does not see this chat.
+        <${Icon} name="eye" size=${12} />Side chat · hidden from Pi
     </div>
     <div class="chat-log" ref=${log}>
         ${chat.length === 0 && html`<div class="muted">No messages yet.</div>`}
@@ -519,6 +823,20 @@ function ChatTab({ highlight, focus }) {
             />`;
         })}
     </div>
+    ${
+        hasNew &&
+        html`<button
+            type="button"
+            class="chat-jump button small"
+            onClick=${() => {
+                follow.current.on = true;
+                setHasNew(false);
+                stick();
+            }}
+        >
+            New messages ↓
+        </button>`
+    }
     <${TypingLine} where="chat" />
     ${
         chatQuote &&
@@ -535,16 +853,21 @@ function ChatTab({ highlight, focus }) {
     }
     ${
         candidates.length > 0 &&
-        html`<div class="mention-list">
+        html`<div class="mention-list" role="listbox" aria-label="Mention someone">
             ${candidates.map(
-                (user) =>
+                (user, index) =>
                     html`<button
-                        class="list-item"
+                        key=${user.id}
+                        type="button"
+                        role="option"
+                        aria-selected=${index === activeMention}
+                        class=${`list-item ${index === activeMention ? "on" : ""}`}
+                        onMouseMove=${() => index !== activeMention && setMentionPick(index)}
                         onMouseDown=${(event) => event.preventDefault()}
                         onClick=${() => pick(user)}
                     >
                         <span>
-                            <span class="avatar" style=${`--who:${personColor(user.id)};width:20px;height:20px`}>${initials(user.name)}</span> ${user.name}
+                            <${Avatar} person=${user} size=${20} /> ${user.name}
                         </span>
                         <span class="muted small">${user.online ? "online" : ""}</span>
                     </button>`,
@@ -560,14 +883,24 @@ function ChatTab({ highlight, focus }) {
             placeholder=${collab() ? "Message… @ to mention" : "Message the people here…"}
             onInput=${(event) => update(event.currentTarget.value, event.currentTarget.selectionStart)}
             onKeyDown=${(event) => {
-                if (
-                    candidates.length > 0 &&
-                    (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))
-                ) {
-                    event.preventDefault();
-                    pick(candidates[0]);
+                if (candidates.length > 0 && !event.isComposing) {
+                    const move = { ArrowDown: 1, ArrowUp: -1 }[event.key];
 
-                    return;
+                    if (move !== undefined) {
+                        event.preventDefault();
+                        setMentionPick(
+                            (activeMention + move + candidates.length) % candidates.length,
+                        );
+
+                        return;
+                    }
+
+                    if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+                        event.preventDefault();
+                        pick(candidates[activeMention]);
+
+                        return;
+                    }
                 }
 
                 if (event.key === "Escape" && mention) {
@@ -602,7 +935,7 @@ function PinsTab({ onShowChat }) {
 
     if (pins.length === 0) {
         return html`<p class="muted">
-            Nothing pinned yet. Pin a reply of Pi's or a chat message to keep it at hand for everyone here.
+            Nothing pinned yet. Pin a reply or chat message to save it here.
         </p>`;
     }
 
@@ -674,7 +1007,7 @@ function NotesTab() {
     };
 
     return html`<p class="muted small">
-        One page of notes for everyone here: the plan, decisions, who does what. Pi does not see it unless you send it.
+        Shared with everyone here. Pi doesn’t see this unless you send it.
     </p>
     ${error && html`<div class="error-box small" role="status">${NOTES_WARNINGS[error]}</div>`}
     ${
