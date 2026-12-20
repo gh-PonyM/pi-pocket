@@ -28,6 +28,7 @@ import {
     transport,
     uid,
     workspaceOrder,
+    worktreeReleasedOf,
 } from "./store-state.js";
 import { api, changingAccount, stopRequests } from "./api-client.js";
 import { attempt, chatNotices, dismiss, holdNotice, notify } from "./notices.js";
@@ -154,6 +155,7 @@ export {
     uid,
     viewSynced,
     workspaceOrder,
+    worktreeReleasedOf,
 };
 
 // The modules above reach the connection through `transport`: they cannot import this module.
@@ -333,6 +335,12 @@ window.addEventListener("online", () => {
  * that. Undefined for a hello the server sends of itself, or after a stream reconnects by itself.
  */
 let helloAsked;
+/** Monotonic count of accepted server `hello` snapshots, incremented even when `keptServer` retains identity. */
+let helloSeq = 0;
+
+export function helloRevision() {
+    return helloSeq;
+}
 
 /** Who hears extensions' events: `extension-ui.js`, which imports this module and so cannot be imported here. */
 const extensionListeners = new Set();
@@ -354,6 +362,77 @@ export function onExtensionEvent(listener) {
     return () => extensionListeners.delete(listener);
 }
 
+// An update pauses the live-edit watcher. Compare each connection's release with the one that answered `/api/me`
+// at boot, not the session cache build (which also changes when extensions change how they present inputs).
+let pageVersion;
+let releaseTimer;
+
+function refreshForRelease(version) {
+    clearTimeout(releaseTimer);
+    pageVersion ??= version;
+
+    if (!version || version === pageVersion || !pageVisible()) {
+        return;
+    }
+
+    const whenIdle = () => {
+        const state = store.state;
+
+        // The next connection checks again. Never navigate a disconnected tab to a browser error page.
+        if (
+            !source ||
+            state.connection !== "open" ||
+            !state.me ||
+            changingAccount ||
+            signingOut ||
+            !pageVisible()
+        ) {
+            return;
+        }
+
+        // Let the update sheet and its outcome notice finish. On desktop an empty composer gets focus automatically.
+        if (
+            !navigator.onLine ||
+            source.silent?.(1.5) ||
+            state.sheet ||
+            state.auth ||
+            state.pipDraftBusy ||
+            state.pipQuote ||
+            state.notices.length ||
+            document.activeElement?.matches(
+                "input, textarea:not(.composer textarea), [contenteditable], iframe",
+            ) ||
+            document.querySelector(
+                ".composer.filled, .composer.sending, .mic-button.listening, .assistant-overlay",
+            )
+        ) {
+            releaseTimer = setTimeout(whenIdle, 1000);
+
+            return;
+        }
+
+        // Even if /api/me and the stream keep reaching different releases, try only once per target in this tab.
+        const key = "pocket.reloadedFor";
+
+        try {
+            if (sessionStorage.getItem(key) === version) {
+                return;
+            }
+
+            sessionStorage.setItem(key, version);
+        } catch {
+            // Without a loop guard, leave the reload to the person.
+            return;
+        }
+
+        location.reload();
+    };
+
+    releaseTimer = setTimeout(whenIdle, 1000);
+}
+
+onPageVisibility(() => refreshForRelease(store.state.server?.pocketVersion));
+
 /** What the server sends, by event name. Both transports deliver the same events. */
 const handlers = {
     // Sent again on each connect, mostly as it was: what is the same keeps its identity (`kept`).
@@ -362,6 +441,8 @@ const handlers = {
             return;
         }
 
+        helloSeq++;
+        refreshForRelease(data.server?.pocketVersion);
         const state = store.state;
         // Only a new connection's first hello answers this tab's asking; any later one, the server sent of itself.
         const asked = helloAsked;
@@ -594,17 +675,36 @@ function coverAccount() {
         return;
     }
 
-    accountCover = document.createElement("dialog");
-    accountCover.className = "account-cover";
-    accountCover.setAttribute("aria-labelledby", "account-check-status");
-    accountCover.innerHTML = `<div class="plain">
+    const cover = document.createElement("dialog");
+
+    accountCover = cover;
+    cover.className = "account-cover";
+    cover.setAttribute("aria-labelledby", "account-check-status");
+    cover.innerHTML = `<div class="plain">
         <p id="account-check-status" role="status">Checking who is signed in…</p>
         <button type="button">Retry</button>
     </div>`;
-    accountCover.addEventListener("cancel", (event) => event.preventDefault());
-    accountCover.querySelector("button").addEventListener("click", () => void restoreAccount());
-    document.body.append(accountCover);
-    accountCover.showModal();
+    cover.addEventListener("cancel", (event) => event.preventDefault());
+    // Escape or Back closes a modal dialog in spite of `cancel` when the page had no user activation since the last
+    // time: it opens again while the check goes on.
+    cover.addEventListener("close", () => {
+        if (accountCover === cover && cover.isConnected) {
+            cover.showModal();
+        }
+    });
+    cover.querySelector("button").addEventListener("click", () => void restoreAccount());
+    document.documentElement.toggleAttribute("data-account-check", true);
+    document.body.append(cover);
+    cover.showModal();
+}
+
+function uncoverAccount() {
+    const cover = accountCover;
+
+    accountCover = null;
+    cover?.close();
+    cover?.remove();
+    document.documentElement.removeAttribute("data-account-check");
 }
 
 async function restoreAccount() {
@@ -639,9 +739,7 @@ async function restoreAccount() {
         }
 
         accountFailures = 0;
-        accountCover.close();
-        accountCover.remove();
-        accountCover = null;
+        uncoverAccount();
         connect();
     } catch (error) {
         if (accountRequest !== request) {
@@ -1016,12 +1114,19 @@ function pollEvents() {
                     // A new session (first poll, or the server restarted): it starts with hello and a full view. The
                     // server made that session, and read the hello's clock, after this request went out.
                     session = data.session;
+                    // A replacement poll session can arrive without a change from closed to open.
+                    lastVisible = null;
                     ack = 0;
                     helloAsked = asked;
                     // It named the session shown when it was asked: a switch still on its way went to the old one.
                     switching = null;
                     switchSeq++;
                     fresh = true;
+                }
+
+                // A resumed poll session sends no new hello. The reload timer may have stopped while offline.
+                if (failures > 0 && !fresh) {
+                    refreshForRelease(store.state.server?.pocketVersion);
                 }
 
                 failures = 0;
@@ -1308,6 +1413,8 @@ export async function start() {
             return;
         }
 
+        helloSeq++;
+        pageVersion ??= hello.server?.pocketVersion;
         store.set({
             me: hello.user,
             users: hello.users,
@@ -1378,7 +1485,8 @@ let lastVisible = null;
 function reportVisibility() {
     const visible = pageVisible();
 
-    if (visible === lastVisible || !collab()) {
+    // While connecting, a report can reach only the old stream. Read the page again on open.
+    if (store.state.connection !== "open" || visible === lastVisible || !collab()) {
         return;
     }
 
@@ -1388,10 +1496,9 @@ function reportVisibility() {
 
 onPageVisibility(reportVisibility);
 store.subscribe((state) => {
-    // Report again after each (re)connect: the server starts every new connection as visible.
     if (state.connection !== "open") {
         lastVisible = null;
-    } else if (lastVisible === null && !pageVisible()) {
+    } else if (lastVisible === null) {
         reportVisibility();
     }
 });

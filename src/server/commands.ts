@@ -18,11 +18,13 @@ import {
 import {
     AgentDoc,
     type CompactionResult,
+    configure,
     type Conversation,
     type ConversationId,
     type InputSubmissionDraft,
     LiveDoc,
     type ModelRef,
+    ResetEntry,
     type SubmissionId,
     type Task,
     type TaskId,
@@ -34,6 +36,7 @@ import { PlanDoc, type Schedule, SessionsDoc, SubagentsDoc } from "./docs.ts";
 import { ATTACHMENTS_HEADING, NOTE_ENTRY } from "./entry-format.ts";
 import { describe, HttpError, optionalText } from "./errors.ts";
 import { type Attachment, checkedUploads, uploadInput } from "./upload-references.ts";
+import type { WorktreePreviewView } from "./worktree-storage.ts";
 import type { Worktree } from "./worktrees.ts";
 import { forModel, issuedModelImage } from "./model-images.ts";
 import { homePath } from "./paths.ts";
@@ -150,16 +153,29 @@ export class Commands {
     }
 
     /**
-     * Run `create` with the folder a new session works in: `cwd`, or with `isolated` the matching folder in a new git
-     * worktree of its own, discarded when `create` fails (`SessionCommands.inPlace`).
+     * Run `create` with the folder a new session works in: `cwd` itself, or, when `isolated`, the matching folder in a
+     * new git worktree of its own, discarded when `create` fails (`SessionCommands.inPlace`).
      */
     inPlace<T>(
         cwd: string,
         isolated: boolean,
         label: string,
         create: (place: Place) => Promise<T>,
+        options?: { isOwner?: boolean },
     ): Promise<T> {
-        return this.#sessions.inPlace(cwd, isolated, label, create);
+        return this.#sessions.inPlace(cwd, isolated, label, create, options);
+    }
+
+    previewWorktree(user: User, cwd?: string, signal?: AbortSignal): Promise<WorktreePreviewView> {
+        return this.#sessions.previewWorktree(user, cwd, signal);
+    }
+
+    previewConversationWorktree(
+        id: ConversationId,
+        user: User,
+        signal?: AbortSignal,
+    ): Promise<WorktreePreviewView> {
+        return this.#sessions.previewConversationWorktree(id, user, signal);
     }
 
     /** Continue one of Pi's sessions from the terminal here (`pi-sessions.ts`). */
@@ -167,9 +183,29 @@ export class Commands {
         return this.#sessions.continuePiSession(user, path);
     }
 
+    isWorktreeInFlight(
+        worktree: Worktree,
+        options?: { ignoreSelfRemoving?: string },
+    ): "removing" | "moving" | "placing" | undefined {
+        return this.#sessions.isWorktreeInFlight(worktree, options);
+    }
+
     /** Remove a session's worktree folder; its branch stays. One with uncommitted changes stays too, unless `force`. */
-    removeWorktree(id: ConversationId, user: User, force: unknown): Promise<void> {
-        return this.#sessions.removeWorktree(id, user, force);
+    removeWorktree(
+        id: ConversationId,
+        user: User,
+        force: unknown,
+        options?: Parameters<SessionCommands["removeWorktree"]>[3],
+    ): Promise<void> {
+        return this.#sessions.removeWorktree(id, user, force, options);
+    }
+
+    releaseCompletedWorktree(
+        id: ConversationId,
+        worktree: Worktree,
+        options: Parameters<SessionCommands["releaseCompletedWorktree"]>[2],
+    ): Promise<void> {
+        return this.#sessions.releaseCompletedWorktree(id, worktree, options);
     }
 
     /** Run `remove` as the one removal of `worktree` (`SessionCommands.whileRemoving`). */
@@ -237,6 +273,7 @@ export class Commands {
         app.requireSteer(user);
         user = this.#queue.requireRequester(id, user.id);
         await app.requireDriver(id, user);
+        app.requireWorktreeNotReleased(id);
 
         // PiP turned off takes nothing, from its person either: it would run without its rules, and be compacted without
         // its own summary (`pip-compact.ts`). What else goes to it (reports, schedules, watches) waits meanwhile.
@@ -401,6 +438,7 @@ export class Commands {
 
         if ("task" in admitted) {
             if (admitted.started) {
+                app.sessionCleanup.autoWorktreeCleanup.cancelCompletionRelease(id);
                 await app.collab.activity(id, user, "interrupted the run");
             }
 
@@ -420,6 +458,10 @@ export class Commands {
 
             if ("known" in admitted && admitted.known === true) {
                 known = true;
+            }
+
+            if (!known) {
+                app.sessionCleanup.autoWorktreeCleanup.cancelCompletionRelease(id);
             }
         }
 
@@ -474,15 +516,23 @@ export class Commands {
             );
         };
 
-        // In the commit that admits it, a Stop under way sends the message after it (`RunQueue.gate`).
+        let notedAdmitted = false;
+
+        // In the commit that admits it, a Stop under way sends the message after it (`RunQueue.gate`), and the wheel is
+        // checked again: it may have moved while the message was made ready.
         const gated = async (tx: Tx) => {
+            notedAdmitted = false;
             await this.#queue.gate(tx, conversation.id);
+            await app.requireDriver(conversation.id, user, tx);
+            await app.requireWorktreeNotReleasedInTx(tx, conversation.id);
             await checkPolicy?.(tx);
+            notedAdmitted = true;
         };
 
         check();
 
         return afterStops(async () => {
+            notedAdmitted = false;
             const noted =
                 !known && app.pip.ownerOf(conversation.id) === undefined
                     ? await app.turnNotes.submit(
@@ -501,7 +551,7 @@ export class Commands {
                     : undefined;
 
             if (noted !== undefined) {
-                return { submissionId: noted };
+                return { submissionId: noted, known: !notedAdmitted };
             }
 
             return app.harness.commit(async (tx) => {
@@ -516,6 +566,8 @@ export class Commands {
 
                 if (!existed) {
                     await this.#queue.gate(tx, conversation.id);
+                    await app.requireDriver(conversation.id, user, tx);
+                    await app.requireWorktreeNotReleasedInTx(tx, conversation.id);
                 }
 
                 const id = await conversation.admit(tx, draft);
@@ -717,10 +769,11 @@ export class Commands {
         }
 
         if (request.cwd !== undefined) {
+            app.requireWorktreeNotReleased(id);
             app.requireWorkspaceOwner(user, request.cwd);
         }
 
-        const conversation = await app.conversation(id);
+        await app.conversation(id);
         const current = await app.agentState(id);
         const ref = request.model ?? current?.model;
         const model =
@@ -787,29 +840,45 @@ export class Commands {
             ...(cwd === undefined ? {} : { cwd }),
         };
 
-        if (request.pipPanel === true) {
-            // Check and save together: a turn may have started while the picker was open.
-            await app.harness.commit(async (tx) => {
-                const live = await tx.doc(LiveDoc, id);
+        const save = async () => {
+            if (request.pipPanel === true) {
+                // Check and save together: a turn may have started while the picker was open.
+                await app.harness.commit(async (tx) => {
+                    const live = await tx.doc(LiveDoc, id);
 
-                if (live.run !== undefined || (live.compactions?.length ?? 0) > 0) {
-                    throw new HttpError(409, "PiP is working. Change its model when it is idle.");
-                }
+                    if (live.run !== undefined || (live.compactions?.length ?? 0) > 0) {
+                        throw new HttpError(
+                            409,
+                            "PiP is working. Change its model when it is idle.",
+                        );
+                    }
 
-                Object.assign(await tx.doc(AgentDoc, id), change);
-            }, context);
+                    Object.assign(await tx.doc(AgentDoc, id), change);
+                }, context);
+            } else {
+                // With the wheel checked again in the same commit: it may have moved meanwhile.
+                await app.harness.commit(async (tx) => {
+                    await app.requireDriver(id, user, tx);
+                    await configure(tx, id, change);
+                }, context);
+            }
+
+            if (cwd !== undefined && app.sessionMeta(id) !== undefined) {
+                await app.harness.commit(async (tx) => {
+                    const meta = (await tx.doc(SessionsDoc)).items[String(id)];
+
+                    if (meta !== undefined) {
+                        meta.cwd = cwd;
+                    }
+                }, context);
+            }
+        };
+
+        // A move into a worktree that is being removed would leave the session in a folder that is gone.
+        if (cwd !== undefined && cwd !== currentCwd) {
+            await this.#sessions.whileMoving(cwd, save);
         } else {
-            await conversation.configure(change, context);
-        }
-
-        if (cwd !== undefined && app.sessionMeta(id) !== undefined) {
-            await app.harness.commit(async (tx) => {
-                const meta = (await tx.doc(SessionsDoc)).items[String(id)];
-
-                if (meta !== undefined) {
-                    meta.cwd = cwd;
-                }
-            }, context);
+            await save();
         }
 
         if (ref !== undefined && request.pipPanel !== true) {
@@ -854,7 +923,20 @@ export class Commands {
             throw new HttpError(413, `Handoff notes are limited to ${MAX_HANDOFF} characters`);
         }
 
-        await (await app.conversation(id)).reset(handoff, context);
+        const conversation = await app.conversation(id);
+        // `Conversation.reset`'s write, with the wheel checked again in the same commit: it may have moved meanwhile.
+        const entry = {
+            kind: ResetEntry.kind,
+            head: "self" as const,
+            ...(handoff === undefined
+                ? {}
+                : { model: [{ role: "user" as const, content: handoff, timestamp: app.now() }] }),
+        };
+
+        await app.harness.commit(async (tx) => {
+            await app.requireDriver(id, user, tx);
+            await conversation.admit(tx, { type: "write", entry });
+        }, context);
         await app.collab.activity(
             id,
             user,
@@ -890,9 +972,11 @@ export class Commands {
             return;
         }
 
-        await (
-            await app.conversation(id)
-        ).configure({ instructions: instructions === "" ? null : instructions }, context);
+        await app.conversation(id);
+        await app.harness.commit(async (tx) => {
+            await app.requireDriver(id, user, tx);
+            await configure(tx, id, { instructions: instructions === "" ? null : instructions });
+        }, context);
         await app.collab.activity(
             id,
             user,
