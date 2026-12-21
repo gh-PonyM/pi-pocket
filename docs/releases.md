@@ -2,7 +2,21 @@
 
 Pi Pocket ships a stable release every Friday. Between two Fridays, the next release comes out as betas that people can choose to run.
 
-**[0.34.0](https://github.com/TannerMidd/pi-pocket/pull/572) · Total Recall and Pi 1.10.** Pi can reread earlier messages after a long chat is summarized. This release also fixes cases where a stop, restart, or crash could lose a message, report, or notice.
+**Latest patch: [0.36.5](https://github.com/TannerMidd/pi-pocket/releases/tag/v0.36.5).** The Windows and macOS installers include Node.js 26.15.1 to fix a [critical JSON.parse vulnerability in Node.js 26](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). **An in-app update does not replace Node.js.** Run the new [Windows](windows.md#updates) or [macOS](macos.md#updates) installer over the old installation. For npm or source installs, update Node.js separately, then quit and relaunch Pi Pocket. Node.js 22 and 24 are not affected by this issue. The launcher also warns about missing [December security fixes](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases) on those lines.
+
+A stale tab no longer shows a black strip beside the update notice ([#624](https://github.com/TannerMidd/pi-pocket/issues/624), [#625](https://github.com/TannerMidd/pi-pocket/pull/625)). Thanks to Bugasu for the report.
+
+**[0.36.0](https://github.com/TannerMidd/pi-pocket/releases/tag/v0.36.0) · Pocket workspace, Changes, and worktrees.** The Pocket theme puts your messages on the right and Pi's replies on the left, above a floating message box. The Sessions sidebar starts at 376 px instead of 432 px. You can interrupt a panel transition by opening another panel. In **Appearance → Motion**, **Auto** follows your system setting. Choose **Reduced** to limit motion in this browser.
+
+Opening chats and scanning Changes do less work under concurrent sessions, and large diffs stay responsive with accurate **Viewed** state while responses stream. When Files docks beside the conversation, typing stays in **Go to file** instead of changing your draft. In Changes, rotating your phone keeps the line you were reading in view, and clearing a temporary filter restores your place if the diff has not changed. A slow symbolic link no longer holds up the folder picker.
+
+Worktrees use project-drive placement (or an explicit `--worktrees` / `PI_POCKET_WORKTREES_DIR` override), pre-creation space checks, and owner controls in **Menu → App settings → Worktrees** (see **Worktrees** in [Features](features.md)). **Allow new worktrees** is on by default while creation stays opt-in per session. **Clean up finished workers' worktrees** is on by default for newly created owner-owned linked workers: after explicit lead acceptance or manual archive, a clean worktree is released after a configurable inactivity delay (default 2 hours), while the branch and read-only history remain (start a new session or worker to continue). Completion, agent archive, or idleness alone do not start release, and follow-up activity cancels a pending release. Session cleanup's separate **Automatic worktree cleanup** for idle archived sessions remains off by default.
+
+Updating from 0.35.0 does not change stored sessions. See [Updates and backups](running.md#updates-and-backups) for installation steps.
+
+**[0.35.0](https://github.com/TannerMidd/pi-pocket/releases/tag/v0.35.0) · Desktop dialogs, phone editing and worktree cleanup.** Dialogs fit their contents on desktop. On a phone, you can keep reading an earlier reply as new text arrives. Owners can inspect worktrees and remove eligible ones by hand. Automatic cleanup is off by default. It removes only clean worktrees from their own archived sessions after a period of inactivity.
+
+**[0.34.0](https://github.com/TannerMidd/pi-pocket/releases/tag/v0.34.0) · Total Recall and Pi 1.10.** Pi can reread earlier messages after a long chat is summarized. This release also fixes cases where a stop, restart, or crash could lose a message, report, or notice.
 
 > [!WARNING]
 > **0.34.0 changes stored data one way.** Pi 1.10 upgrades stored conversation documents (`pi.live` 3 → 4) the first time it writes them. Pi Pocket 0.33, on Pi 1.8, then cannot start on that data. Back up `~/.pi-pocket` before you update. To go back to 0.33, restore that backup: do not install 0.33 over the upgraded data.

@@ -31,6 +31,7 @@ import {
     Icon,
     popAnchor,
     useMinute,
+    usePresence,
     useSecond,
 } from "./ui.js";
 
@@ -38,14 +39,14 @@ const coarse = matchMedia("(pointer: coarse)").matches;
 
 /**
  * The status line's shorter forms, in the order a narrow line takes them until it fits on one row: shorter words and
- * gaps, no "1 here" while you are alone, extensions' items' short forms, the guard's and the context's labels, the
- * usage's window ("7d"), then the cache, the usage's "used" and word, the wait for the first token, and last the
- * usage's meter ("41%" alone).
+ * gaps first, then the others in order.
  */
 const SHORTER = [
-    ...["words", "here", "ext", "guard", "context", "window", "cache"],
-    ...["used", "wait", "bare"],
+    ...["words", "here", "cache", "wait", "ext", "window", "context"],
+    ...["used", "guard", "bare"],
 ];
+/** A line that fits on no row even so keeps the nouns: a bare "2" or "failed" says too little. */
+const KEEP_NOUNS = SHORTER.slice(0, SHORTER.indexOf("guard"));
 /** What each status line was last fitted for: its text. Its width is the observer's to watch. */
 const fitted = new WeakMap();
 
@@ -94,6 +95,8 @@ function fitStatus(line, again = false) {
             return;
         }
     }
+
+    line.dataset.short = KEEP_NOUNS.join(" ");
 }
 
 /** Keep the status line in `ref` on one row: after every render, when its width changes, and once the font loads. */
@@ -222,7 +225,7 @@ defineItem("status", {
             class=${`here ${here === 1 ? "alone" : ""}`}
             title=${`${(view.viewers ?? []).join(", ")}${view.clients > here ? ` · ${view.clients} tabs` : ""}`}
         >
-            ${here} here
+            <span class="num">${here}</span> here
         </span>`;
     },
 });
@@ -302,6 +305,7 @@ function ContextItem() {
     const fill = contextFill();
     const { view, me, server } = store.state;
     const [open, setOpen] = useState(false);
+    const [shown, leaving] = usePresence(open ? true : null, 150);
     const [anchor, setAnchor] = useState(null);
     const [draft, setDraft] = useState("");
     const [saving, setSaving] = useState(false);
@@ -313,7 +317,13 @@ function ContextItem() {
     const canEditThreshold =
         !isPip && me?.role === "owner" && Boolean(model) && (view.agent?.contextWindow ?? 0) > 0;
 
-    const close = () => setOpen(false);
+    const close = () => {
+        if (wrap.current?.querySelector(".context-menu")?.contains(document.activeElement)) {
+            wrap.current?.querySelector("button.context")?.focus({ preventScroll: true });
+        }
+
+        setOpen(false);
+    };
 
     useBack(open, close);
     useEffect(() => {
@@ -327,7 +337,7 @@ function ContextItem() {
             return;
         }
 
-        const place = () => setAnchor(popAnchor(".status-line .context"));
+        const place = () => setAnchor(popAnchor(".status-line .context", 300));
 
         place();
 
@@ -416,10 +426,12 @@ function ContextItem() {
             <span class="num">${fill.about}${fill.percent}%</span>
         </button>
         ${
-            open &&
+            shown &&
             html`<div
-                class=${`pop-menu context-menu ${anchor ? (anchor.down ? "down" : "") : "free"}`}
-                style=${anchorStyle(anchor && { ...anchor, width: Math.min(anchor.width, 300) })}
+                class=${`pop-menu context-menu ${anchor ? (anchor.down ? "down" : "") : "free"} ${leaving ? "leaving" : ""}`}
+                data-state=${leaving ? "closing" : undefined}
+                inert=${leaving}
+                style=${anchorStyle(anchor)}
                 role="dialog"
                 aria-label="Context usage"
             >
@@ -494,12 +506,13 @@ function ContextItem() {
                             <button
                                 type="button"
                                 class="button small"
+                                title="Pi starts without prior messages: you confirm it first"
                                 onClick=${() => {
                                     close();
-                                    void attempt(() => actions.reset());
+                                    openSheet({ type: "reset" });
                                 }}
                             >
-                                New context
+                                New context…
                             </button>
                         </div>`
                     }
@@ -597,6 +610,7 @@ function UsageItem() {
 
     const { window, state, until } = view;
     const limited = state === "limited";
+    const hasPercent = window?.left !== undefined;
     const countText = limited && until !== undefined ? hoursMinutes(until - now) : "";
 
     return html`<button
@@ -617,11 +631,13 @@ function UsageItem() {
                 ? html`<span class="word">Limited</span>`
                 : state === "low" && html`<span class="word">Low</span>`
         }
-        ${!limited && window.tag !== "" && html`<span class="tag">${window.tag}</span>`}
-        ${!limited && html`<${UsageMeter} state=${state} used=${usedShare(window)} />`}
+        ${!limited && hasPercent && window.tag !== "" && html`<span class="tag">${window.tag}</span>`}
+        ${!limited && hasPercent && html`<${UsageMeter} state=${state} used=${usedShare(window)} />`}
         <span class="val">
-            <span class="num">${limited ? countText : percent(window)}</span>
-            ${limited ? "" : html`<span class="used"> used</span>`}
+            <span class="num">
+                ${limited ? countText : hasPercent ? percent(window) : words.text}
+            </span>
+            ${limited || !hasPercent ? "" : html`<span class="used"> used</span>`}
         </span>
     </button>`;
 }
@@ -709,7 +725,8 @@ defineItem("status", {
             >
                 <span class="dot" aria-hidden="true"></span>
                 <span class="num">${count}</span>
-                <span class="word">${" "}in background</span>
+                <span class="word long">${" "}in background</span>
+                <span class="word short">${count === 1 ? "job" : "jobs"}</span>
             </button>`
         );
     },
@@ -836,9 +853,13 @@ export function StatusLine() {
 
     useStatusFit(line);
 
-    // A tap on the line says what it shows (the guard's pill has its own); with a mouse, the tooltips do.
     const explain = (event) => {
-        if (coarse && !event.target.closest("button")) {
+        if (
+            coarse &&
+            !event.target.closest(
+                'button, a, input, select, textarea, label, summary, [role="dialog"], [role="menu"]',
+            )
+        ) {
             notify("info", details.join(" · "));
         }
     };

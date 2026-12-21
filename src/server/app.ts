@@ -7,6 +7,11 @@
  * `alerts.ts`, provider sign-ins in `providers.ts`, and each conversation's shared live view in `room.ts`.
  */
 import { type ManagedFolderProof, ManagedStorage } from "./managed-storage.ts";
+import {
+    WORKTREES_DISABLED_MESSAGE,
+    WorktreeSpaceLedger,
+    type WorktreeStorageFsOps,
+} from "./worktree-storage.ts";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { cpus, homedir, loadavg } from "node:os";
@@ -140,6 +145,8 @@ import { Themes } from "./themes.ts";
 import { LimitGate, type LimitTuning } from "./limit-gate.ts";
 import {
     canRefreshUsage,
+    isUsableUsageToken,
+    KEY_INSPECTED_USAGE_PROVIDERS,
     UsageRefresher,
     UsageStore,
     type UsageProvider,
@@ -218,6 +225,9 @@ import {
     setPipCompactAt,
     setSubagentModels,
     setThemeDefault,
+    setWorktreeCleanupDelayHours,
+    setWorktreeCleanupOnComplete,
+    setWorktreesEnabled,
     setupGuardModel,
     setupLocalClassifier,
     themeDefaultStillHere,
@@ -449,6 +459,7 @@ function failedSubagents(
 export interface OpenOptions {
     dataDir: string;
     defaultCwd: string;
+    worktreesDir?: string;
     supervised: boolean;
     log?: (line: string) => void;
     rotateOwnerToken?: boolean;
@@ -458,6 +469,8 @@ export interface OpenOptions {
     limits?: Partial<LimitTuning>;
     /** Tests inject a fetch for on-demand subscription usage refreshes (`usage.ts`). */
     usageFetch?: typeof fetch;
+    worktreeFsOps?: WorktreeStorageFsOps;
+    worktreeCompletionGraceMs?: number;
     /** The clock durable work runs by, such as scheduled messages. Tests move it ahead. */
     now?: () => number;
     /** How often to look whether the clock jumped ahead, in milliseconds (`watchClock`). Tests make it short. */
@@ -487,6 +500,10 @@ export class PocketApp {
     readonly canonicalDataDir: string;
     readonly managedStorage: ManagedStorage;
     readonly defaultCwd: string;
+    readonly worktreesDir: string | undefined;
+    readonly worktreeSpaceLedger = new WorktreeSpaceLedger();
+    readonly worktreeFsOps: WorktreeStorageFsOps | undefined;
+    readonly worktreeCompletionGraceMs: number | undefined;
     readonly supervised: boolean;
     readonly startedAt = Date.now();
     readonly #code = serverBuild();
@@ -522,8 +539,10 @@ export class PocketApp {
     readonly limits: LimitGate;
     /** What each provider's last response said about its limits (`usage.ts`); only the owner sees it. */
     readonly usage: UsageStore;
-    /** On-demand subscription usage refresher with per-provider cooldowns (`usage.ts`). */
+    /** On-demand usage refresher with per-provider cooldowns (`usage.ts`). */
     readonly usageRefresher: UsageRefresher;
+    /** Cached key eligibility for providers whose API-key prefix decides refreshability (e.g. MiniMax). */
+    readonly #usageKeyEligible = new Map<string, boolean>();
     /** Keeps the prompt cache warm while a run waits on a tool call (`cache-keeper.ts`). */
     readonly cacheKeeper: CacheKeeper;
     readonly schedules = new Schedules(this);
@@ -712,6 +731,16 @@ export class PocketApp {
         this.#clockCheckMs = options.clockCheckMs ?? 30_000;
         this.dataDir = options.dataDir;
         this.defaultCwd = options.defaultCwd;
+        const rawWorktreesDir = options.worktreesDir?.trim();
+
+        this.worktreesDir =
+            rawWorktreesDir === undefined || rawWorktreesDir === ""
+                ? undefined
+                : workspaceScheme(rawWorktreesDir) !== undefined || rawWorktreesDir.includes("\0")
+                  ? rawWorktreesDir
+                  : resolve(rawWorktreesDir);
+        this.worktreeFsOps = options.worktreeFsOps;
+        this.worktreeCompletionGraceMs = options.worktreeCompletionGraceMs;
         this.supervised = options.supervised;
         this.updates = new Updates({
             appRoot: this.#appRoot,
@@ -772,13 +801,28 @@ export class PocketApp {
         this.usageRefresher = new UsageRefresher({
             store: this.usage,
             getToken: async (providerId, signal) => {
-                if (!this.models.isUsingOAuth(providerId)) {
+                const kind: UsageProvider["kind"] = this.models.isUsingOAuth(providerId)
+                    ? "subscription"
+                    : "key";
+
+                if (!canRefreshUsage(providerId, kind)) {
                     return undefined;
                 }
 
                 const resolved = await this.models.getAuth(providerId, { signal });
 
-                return resolved?.auth.apiKey;
+                if (
+                    kind === "subscription" &&
+                    !canRefreshUsage(providerId, "key") &&
+                    resolved?.source !== undefined &&
+                    resolved.source !== "OAuth"
+                ) {
+                    return undefined;
+                }
+
+                const key = resolved?.auth.apiKey;
+
+                return isUsableUsageToken(providerId, key) ? key : undefined;
             },
             ...(options.usageFetch === undefined ? {} : { fetch: options.usageFetch }),
         });
@@ -1159,6 +1203,7 @@ export class PocketApp {
         // Shapes Pi Durable's ordinary-session `CompactionTask.summarize` input without altering its lifecycle.
         this.sessionCompaction.install(this.models);
         await this.models.getAvailable().catch(() => []);
+        await this.syncUsageEligibility();
 
         const registry = createRegistry();
 
@@ -1440,7 +1485,12 @@ export class PocketApp {
             );
         void this.sessionCleanup
             .resume()
-            .catch((error: unknown) => this.#log(`Removals could not go on: ${describe(error)}`));
+            .catch((error: unknown) => this.#log(`Removals could not go on: ${describe(error)}`))
+            .finally(() => {
+                if (this.#closing === undefined) {
+                    this.sessionCleanup.autoWorktreeCleanup.start();
+                }
+            });
         // Asset bytes that a deleted artifact left, if a restart cut its sweep off (`artifacts.ts`).
         void sweepAssets(this).catch((error: unknown) =>
             this.#log(`Unused artifact assets could not be removed: ${describe(error)}`),
@@ -1529,6 +1579,7 @@ export class PocketApp {
         } while (cursor !== undefined);
 
         await this.attribution.repair(unrecorded);
+        await this.shell.recover(storage);
 
         return conversations;
     }
@@ -1665,6 +1716,7 @@ export class PocketApp {
 
         // Keep the in-memory recall control index synchronized with committed entries (zero DB reads/writes).
         this.transcriptRecall.observeCommit(publication);
+        this.shell.observeCommit(publication);
 
         // After `#endedBy` is set above: a turn that wakes for its run's end reads when PiP became idle.
         for (const id of touched) {
@@ -2309,6 +2361,8 @@ export class PocketApp {
 
     /** Where a conversation's commands run: its folder here, or its workspace provider's env. */
     envFor(id: ConversationId): ExecutionEnv {
+        this.requireWorktreeNotReleased(id);
+
         return this.#wrapped(id, this.cwdOf(id));
     }
 
@@ -2460,9 +2514,9 @@ export class PocketApp {
         }
     }
 
-    /** A provider came or went, or its sign-in changed: the owner's tabs get the usage list again. */
+    /** A provider came or went, or its sign-in changed: refresh key eligibility and tell the owner's tabs. */
     providersChanged(): void {
-        this.#usageChanged();
+        void this.syncUsageEligibility().finally(() => this.#usageChanged());
     }
 
     /** Every connected tab. */
@@ -2858,6 +2912,36 @@ export class PocketApp {
     }
 
     /**
+     * Inspect local credentials for providers whose API-key shape determines whether on-demand usage applies
+     * (e.g. MiniMax Coding Plan keys vs pay-as-you-go `sk-api-` keys). Never sends network requests.
+     */
+    async syncUsageEligibility(): Promise<void> {
+        const configured = new Set(
+            this.providers
+                .list(true)
+                .filter((provider) => provider.configured)
+                .map((provider) => provider.id),
+        );
+
+        await Promise.all(
+            [...KEY_INSPECTED_USAGE_PROVIDERS].map(async (providerId) => {
+                if (!configured.has(providerId) && !this.models.hasConfiguredAuth(providerId)) {
+                    this.#usageKeyEligible.delete(providerId);
+
+                    return;
+                }
+
+                const resolved = await this.models.getAuth(providerId).catch(() => undefined);
+
+                this.#usageKeyEligible.set(
+                    providerId,
+                    isUsableUsageToken(providerId, resolved?.auth.apiKey),
+                );
+            }),
+        );
+    }
+
+    /**
      * The usage the owner sees: each connected provider (a sign-in or a key) with what its last response said about its
      * limits, and whether the limit gate holds it. Nothing is asked of any provider.
      */
@@ -2870,27 +2954,38 @@ export class PocketApp {
         const kindOf = (id: string): UsageProvider["kind"] =>
             this.models.isUsingOAuth(id) ? "subscription" : "key";
 
-        const entryOf = (id: string, name: string) => {
+        const entryOf = (id: string, name: string, configured: boolean) => {
             const kind = kindOf(id);
+            const refreshable =
+                configured &&
+                canRefreshUsage(id, kind) &&
+                (!KEY_INSPECTED_USAGE_PROVIDERS.has(id) || this.#usageKeyEligible.get(id) === true);
 
             return {
                 id,
                 name,
                 kind,
-                ...(canRefreshUsage(id, kind) ? { refreshable: true as const } : {}),
+                ...(refreshable ? { refreshable: true as const } : {}),
             };
         };
 
         for (const provider of this.providers.list(true)) {
             if (provider.configured) {
-                known.set(provider.id, entryOf(provider.id, provider.name));
+                known.set(provider.id, entryOf(provider.id, provider.name, true));
             }
         }
 
         // A provider that answered but is not listed as signed in (a key in the environment) still has numbers.
         for (const id of this.usage.seen()) {
             if (!known.has(id)) {
-                known.set(id, entryOf(id, this.models.getProvider(id)?.name ?? id));
+                known.set(
+                    id,
+                    entryOf(
+                        id,
+                        this.models.getProvider(id)?.name ?? id,
+                        this.models.hasConfiguredAuth(id),
+                    ),
+                );
             }
         }
 
@@ -2937,8 +3032,10 @@ export class PocketApp {
         return user.role === "owner" ? this.usageSnapshot() : undefined;
     }
 
-    /** Fetch fresh usage on demand for configured subscription providers (or one named provider), subject to cooldown. */
+    /** Fetch fresh usage on demand for configured refreshable providers (or one named provider), subject to cooldown. */
     async refreshUsage(providerId?: string, signal?: AbortSignal): Promise<UsageRefreshResult> {
+        await this.syncUsageEligibility();
+
         const refreshable = this.usageSnapshot()
             .providers.filter((provider) => provider.refreshable === true)
             .map((provider) => provider.id);
@@ -3790,6 +3887,9 @@ export class PocketApp {
                 collab: 2,
                 reactions: REACTIONS,
                 approvalRule: this.config.approvalRule,
+                worktreesEnabled: this.config.worktreesEnabled,
+                worktreeCleanupOnComplete: this.config.worktreeCleanupOnComplete,
+                worktreeCleanupDelayHours: this.config.worktreeCleanupDelayHours,
                 // The model and thinking level new sessions start with, or null for the last one picked.
                 defaultModel: this.config.defaultModel ?? null,
                 // The theme and colors of browsers that have not chosen their own, or null for the app's own.
@@ -4439,6 +4539,15 @@ export class PocketApp {
             ...(meta?.worktree === undefined
                 ? {}
                 : { worktree: { branch: meta.worktree.branch, source: meta.worktree.source } }),
+            ...(meta?.worktreeReleased === undefined
+                ? {}
+                : {
+                      worktreeReleased: {
+                          branch: meta.worktreeReleased.branch,
+                          at: meta.worktreeReleased.at,
+                          state: meta.worktreeReleased.state,
+                      },
+                  }),
             // Whether a fork could get a worktree of its own.
             ...(meta === undefined
                 ? {}
@@ -4859,6 +4968,62 @@ export class PocketApp {
         return setApprovalRule(this, this.#owner, user, rule);
     }
 
+    setWorktreesEnabled(user: User, enabled: unknown): Promise<void> {
+        return setWorktreesEnabled(this, this.#owner, user, enabled);
+    }
+
+    setWorktreeCleanupOnComplete(user: User, enabled: unknown): Promise<void> {
+        return setWorktreeCleanupOnComplete(this, this.#owner, user, enabled);
+    }
+
+    setWorktreeCleanupDelayHours(user: User, hours: unknown): Promise<void> {
+        return setWorktreeCleanupDelayHours(this, this.#owner, user, hours);
+    }
+
+    requireWorktreesEnabled(): void {
+        if (!this.config.worktreesEnabled) {
+            throw new HttpError(403, WORKTREES_DISABLED_MESSAGE);
+        }
+    }
+
+    releasedWorktreeMessage(id: ConversationId): string | undefined {
+        const root = this.rootOf(id);
+        const released = this.sessionMeta(root)?.worktreeReleased;
+
+        if (released === undefined) {
+            return undefined;
+        }
+
+        return `This worker's worktree was released after completion (branch ${released.branch} stays in the repository). Start a new session or worker to continue.`;
+    }
+
+    requireWorktreeNotReleased(id: ConversationId): void {
+        const message = this.releasedWorktreeMessage(id);
+
+        if (message !== undefined) {
+            throw new HttpError(409, message);
+        }
+    }
+
+    /** Transaction-scoped fail-closed guard against races between execution admission and completion release. */
+    async requireWorktreeNotReleasedInTx(tx: Tx, id: ConversationId): Promise<void> {
+        const root = this.rootOf(id);
+        const meta = (await tx.doc(SessionsDoc)).items[String(root)];
+        const released = meta?.worktreeReleased;
+
+        if (released !== undefined) {
+            throw new HttpError(
+                409,
+                `This worker's worktree was released after completion (branch ${released.branch} stays in the repository). Start a new session or worker to continue.`,
+            );
+        }
+
+        // Admitting any new execution durably revokes any pending completion-release handoff.
+        if (meta?.worktreeReleaseHandoff !== undefined) {
+            delete meta.worktreeReleaseHandoff;
+        }
+    }
+
     setLimitWaitHours(user: User, hours: unknown): Promise<void> {
         return setLimitWaitHours(this, this.#owner, user, hours);
     }
@@ -5014,6 +5179,7 @@ export class PocketApp {
             if (jumped) {
                 this.#armWake(this.#wakeAt);
                 this.#resumeHarness();
+                this.sessionCleanup.autoWorktreeCleanup.rescheduleCompletionReleases();
             }
         }, this.#clockCheckMs);
         this.#clockTimer.unref();
@@ -5023,12 +5189,13 @@ export class PocketApp {
 
     close(): Promise<void> {
         this.#closing ??= (async () => {
-            // First, while everything still works: a worktree removal that git runs ends with its commit. Not for long:
-            // the rest must close too, and the next start finishes a removal that a stop cut off after git.
+            // First, while everything still works: stop automatic housekeeping and let in-flight worktree
+            // removals finish their commits. Not for long: the rest must close too, and the next start finishes
+            // any removal cut off after git.
             let removalsLimit: NodeJS.Timeout | undefined;
 
             await Promise.race([
-                this.commands.removalsSettled(),
+                Promise.allSettled([this.sessionCleanup.close(), this.commands.removalsSettled()]),
                 new Promise<void>((resolve) => {
                     removalsLimit = setTimeout(resolve, CLEANUP_LIMIT_MS);
                 }),
